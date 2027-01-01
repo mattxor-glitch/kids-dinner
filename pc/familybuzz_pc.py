@@ -535,8 +535,17 @@ class App:
                                             "or on another PC's Receive tab.", foreground="#555").pack(anchor="w")
             return
         for k in self.cfg["kids"]:
-            v = self.selected.setdefault(k["topic"], tk.BooleanVar(value=True))
+            if k["topic"] not in self.selected:
+                saved = self.cfg.data.get("selected")  # None until something is ticked or unticked
+                v = tk.BooleanVar(value=saved is None or k["topic"] in saved)
+                v.trace_add("write", lambda *_: self.save_selected())
+                self.selected[k["topic"]] = v
+            v = self.selected[k["topic"]]
             ttk.Checkbutton(self.kids_frame, text=k["name"], variable=v).pack(anchor="w")
+
+    def save_selected(self):
+        """Remembers who is ticked, so it's the same next time the app opens."""
+        self.cfg["selected"] = [t for t, v in self.selected.items() if v.get()]
 
     def add_kid(self):
         name = simpledialog.askstring(APP, "Name (e.g. Emma's phone):", parent=self.root)
@@ -555,7 +564,10 @@ class App:
             messagebox.showerror(APP, "That code doesn't look right. It starts with fam-", parent=self.root)
             return
         self.cfg["kids"] = [k for k in self.cfg["kids"] if k["topic"] != code] + [{"name": name.strip(), "topic": code}]
-        self.selected[code] = tk.BooleanVar(value=True)
+        self.selected.pop(code, None)
+        saved = self.cfg.data.get("selected")
+        if saved is not None and code not in saved:
+            self.cfg["selected"] = saved + [code]
         self.render_kids()
 
     def remove_kid(self):

@@ -17,39 +17,6 @@ import android.widget.RadioGroup
 import android.widget.RemoteViews
 import android.widget.ScrollView
 import android.widget.Toast
-import org.json.JSONArray
-import org.json.JSONObject
-
-/** Sending shared by the app and the home-screen widgets. */
-object Sender {
-    data class Kid(val name: String, val topic: String)
-
-    fun kids(ctx: Context): List<Kid> {
-        val arr = JSONArray(ctx.store().getString("kids", "[]"))
-        return (0 until arr.length()).map { arr.getJSONObject(it) }.map { Kid(it.getString("name"), it.getString("topic")) }
-    }
-
-    /** Blocking. Sends to every kid, records it in Recent, returns how many failed. */
-    @Synchronized
-    fun sendToAll(ctx: Context, text: String, level: String): Pair<Int, Int> {
-        val targets = kids(ctx)
-        val from = (ctx.store().getString("myName", "") ?: "").ifBlank { "Parent" }
-        val now = System.currentTimeMillis()
-        val fresh = JSONArray()
-        var failed = 0
-        targets.forEach { kid ->
-            val b = Buzz(Ids.random(12), from, text, level, now)
-            val ok = Ntfy.publish(kid.topic, b.toJson())
-            if (!ok) failed++
-            fresh.put(JSONObject().put("mid", b.id).put("kid", kid.name).put("topic", kid.topic)
-                .put("text", text).put("at", now).put("ok", ok))
-        }
-        val old = JSONArray(ctx.store().getString("history", "[]"))
-        for (i in 0 until minOf(old.length(), 30)) fresh.put(old.getJSONObject(i))
-        ctx.store().edit().putString("history", fresh.toString()).apply()
-        return targets.size to failed
-    }
-}
 
 /** Home-screen button: one tap sends its message to all kids. */
 class BuzzWidget : AppWidgetProvider() {

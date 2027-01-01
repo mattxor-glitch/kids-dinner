@@ -34,6 +34,12 @@ Every push to `main` builds all three on GitHub. They land on the repo's **Relea
 
 Install **FamilyBuzz-Parent.apk** and enter your name (e.g. "Dad"). Then tap **+ Add a kid's phone or PC** for each kid. Copy the code first and the app fills it in. Do the same on your wife's phone using the same codes.
 
+## Scheduling messages
+
+In the Parent app, write a message, tick who it's for, pick how loud, then tap **Schedule…**. Choose a time, then either **Once** (and a day), **Weekdays**, **Every day**, or tap your own days (e.g. S M T W T for school nights). Scheduled messages are listed under **Scheduled**; tap one to delete it. They go out from your phone at that time, so your phone needs to be on with internet. You get a quiet notification when each one is sent.
+
+The Parent app (and the PC app) remember which kids you had ticked last time.
+
 ## Setting up a Windows PC
 
 Run **FamilyBuzz-PC.exe**. Windows SmartScreen will warn because the app isn't signed; choose *More info → Run anyway*.

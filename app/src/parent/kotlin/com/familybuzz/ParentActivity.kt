@@ -1,8 +1,13 @@
 package com.familybuzz
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.DatePickerDialog
+import android.app.TimePickerDialog
 import android.content.ClipboardManager
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -15,23 +20,25 @@ import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
+import android.widget.TextView
 import android.widget.Toast
+import android.widget.ToggleButton
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.DateFormat
+import java.util.Calendar
 import java.util.Date
 
 class ParentActivity : Activity() {
-
-    private data class Kid(val name: String, val topic: String)
 
     private lateinit var kidsBox: LinearLayout
     private lateinit var msgInput: EditText
     private lateinit var levelGroup: RadioGroup
     private lateinit var historyBox: LinearLayout
+    private lateinit var schedulesBox: LinearLayout
     private lateinit var fromLabel: android.widget.TextView
 
-    private val selected = mutableSetOf<String>()
+    private lateinit var selected: MutableSet<String>
     private val handler = Handler(Looper.getMainLooper())
     private var pollUntil = 0L
 
@@ -47,16 +54,18 @@ class ParentActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        selected = Sender.selected(this)
         buildUi()
-        kids().forEach { selected.add(it.topic) }
         renderKids()
         renderHistory()
+        Scheduler.armAll(this) // in case the phone or app was restarted
         if (myName().isBlank()) editName()
     }
 
     override fun onResume() {
         super.onResume()
-        renderHistory() // a widget may have sent something while we were away
+        renderHistory() // a widget or schedule may have sent something while we were away
+        renderSchedules()
         refreshAcks()
     }
 
@@ -97,7 +106,7 @@ class ParentActivity : Activity() {
         root.add(section("How loud"))
         levelGroup = RadioGroup(this)
         val levels = listOf(
-            Triple(1, "Gentle", "A normal notification"),
+            Triple(1, "Gentle", "Pop-up and a short vibration"),
             Triple(2, "Loud", "Alarm sound for 10 seconds, even on silent"),
             Triple(3, "Take over the screen", "Full-screen alarm until they tap \"Got it\""),
         )
@@ -112,10 +121,20 @@ class ParentActivity : Activity() {
         levelGroup.check(store().getInt("lastLevel", 2))
         root.add(levelGroup)
 
-        root.add(button("Send") { send() }.apply {
-            textSize = 18f
-            setPadding(0, dp(14), 0, dp(14))
+        root.add(hbox().apply {
+            add(button("Send") { send() }.apply {
+                textSize = 18f
+                setPadding(0, dp(14), 0, dp(14))
+            }, 2f)
+            add(button("Schedule…") { openScheduler() }.apply {
+                textSize = 16f
+                setPadding(0, dp(14), 0, dp(14))
+            }, 1f)
         })
+
+        root.add(section("Scheduled"))
+        schedulesBox = vbox(0)
+        root.add(schedulesBox)
 
         root.add(section("Recent"))
         historyBox = vbox(0)
@@ -143,6 +162,7 @@ class ParentActivity : Activity() {
                 isChecked = kid.topic in selected
                 setOnCheckedChangeListener { _, checked ->
                     if (checked) selected.add(kid.topic) else selected.remove(kid.topic)
+                    Sender.saveSelected(this@ParentActivity, selected)
                 }
                 setOnLongClickListener { removeKid(kid); true }
             })
@@ -177,34 +197,28 @@ class ParentActivity : Activity() {
 
     // ---------------- Actions ----------------
 
-    private fun send() {
+    /** Checks the form; returns (targets, text, level) or null after telling the user what's missing. */
+    private fun readForm(): Triple<List<Sender.Kid>, String, String>? {
         val text = msgInput.text.toString().trim()
         val targets = kids().filter { it.topic in selected }
-        if (targets.isEmpty()) { toast("Pick at least one kid"); return }
-        if (text.isEmpty()) { toast("Type a message or tap a quick phrase"); return }
-        val from = myName().ifBlank { "Parent" }
+        if (targets.isEmpty()) { toast("Pick at least one kid"); return null }
+        if (text.isEmpty()) { toast("Type a message or tap a quick phrase"); return null }
         val level = when (levelGroup.checkedRadioButtonId) {
             1 -> Buzz.GENTLE
             3 -> Buzz.TAKEOVER
             else -> Buzz.LOUD
         }
         store().edit().putInt("lastLevel", levelGroup.checkedRadioButtonId).apply()
+        return Triple(targets, text, level)
+    }
 
-        val now = System.currentTimeMillis()
-        val sends = targets.map { it to Buzz(Ids.random(12), from, text, level, now) }
+    private fun send() {
+        val (targets, text, level) = readForm() ?: return
+        val app = applicationContext
         Thread {
-            val results = sends.map { (kid, buzz) -> Triple(kid, buzz, Ntfy.publish(kid.topic, buzz.toJson())) }
+            val (_, failed) = Sender.send(app, targets, text, level)
             runOnUiThread {
-                val h = history()
-                val fresh = JSONArray()
-                results.forEach { (kid, buzz, ok) ->
-                    fresh.put(JSONObject().put("mid", buzz.id).put("kid", kid.name).put("topic", kid.topic)
-                        .put("text", buzz.text).put("at", buzz.sentAt).put("ok", ok))
-                }
-                for (i in 0 until minOf(h.length(), 30)) fresh.put(h.getJSONObject(i))
-                saveHistory(fresh)
                 renderHistory()
-                val failed = results.count { !it.third }
                 if (failed == 0) {
                     toast("Sent")
                     msgInput.setText("")
@@ -213,6 +227,150 @@ class ParentActivity : Activity() {
                 scheduleAckPoll()
             }
         }.start()
+    }
+
+    // ---------------- Scheduling ----------------
+
+    private fun openScheduler() {
+        val (targets, text, level) = readForm() ?: return
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            // Only used to tell you when a scheduled message went out.
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
+        }
+
+        val start = Calendar.getInstance().apply {
+            add(Calendar.MINUTE, 35)
+            set(Calendar.MINUTE, get(Calendar.MINUTE) / 5 * 5)
+        }
+        var hour = start.get(Calendar.HOUR_OF_DAY)
+        var minute = start.get(Calendar.MINUTE)
+        var days = 0
+        var pickedDate: Calendar? = null // for one-offs; null = the next time that clock time comes round
+        val tf = DateFormat.getTimeInstance(DateFormat.SHORT)
+
+        fun onceAt(): Long {
+            val c = (pickedDate?.clone() as Calendar?) ?: Calendar.getInstance()
+            c.set(Calendar.HOUR_OF_DAY, hour); c.set(Calendar.MINUTE, minute)
+            c.set(Calendar.SECOND, 0); c.set(Calendar.MILLISECOND, 0)
+            if (pickedDate == null && c.timeInMillis <= System.currentTimeMillis()) c.add(Calendar.DAY_OF_YEAR, 1)
+            return c.timeInMillis
+        }
+        fun build(id: Int) = Schedule(id, text, level, targets, hour, minute, days, if (days == 0) onceAt() else 0L)
+
+        val box = vbox(20)
+        box.add(label("\"$text\"", 17f, true))
+        box.add(label("To ${targets.joinToString { it.name }}", 14f).apply { alpha = 0.75f })
+
+        val timeBtn = button("") {}
+        val dateBtn = button("") {}
+        val summary = label("", 14f).apply { setPadding(0, dp(12), 0, 0) }
+        val dayOrder = listOf(Calendar.SUNDAY to "S", Calendar.MONDAY to "M", Calendar.TUESDAY to "T",
+            Calendar.WEDNESDAY to "W", Calendar.THURSDAY to "T", Calendar.FRIDAY to "F", Calendar.SATURDAY to "S")
+        val toggles = mutableListOf<ToggleButton>()
+
+        fun refresh() {
+            val c = Calendar.getInstance().apply { set(Calendar.HOUR_OF_DAY, hour); set(Calendar.MINUTE, minute) }
+            timeBtn.text = "Time: ${tf.format(c.time)}"
+            dateBtn.visibility = if (days == 0) android.view.View.VISIBLE else android.view.View.GONE
+            val next = build(0).nextAfter(System.currentTimeMillis())
+            dateBtn.text = "Day: " + Scheduler.describeWhen(onceAt()).substringBefore(" at ")
+            toggles.forEachIndexed { i, t -> t.isChecked = days and (1 shl dayOrder[i].first) != 0 }
+            summary.text = when {
+                next == null -> "⚠️ That time has already passed."
+                days == 0 -> "Sends once: ${Scheduler.describeWhen(next)}"
+                else -> "Repeats ${Scheduler.describeDays(days).lowercase()}. First one: ${Scheduler.describeWhen(next)}"
+            }
+        }
+
+        timeBtn.setOnClickListener {
+            TimePickerDialog(this, { _, h, m -> hour = h; minute = m; refresh() }, hour, minute,
+                android.text.format.DateFormat.is24HourFormat(this)).show()
+        }
+        dateBtn.setOnClickListener {
+            val c = Calendar.getInstance().apply { timeInMillis = onceAt() }
+            DatePickerDialog(this, { _, y, mo, d ->
+                pickedDate = Calendar.getInstance().apply { set(y, mo, d) }
+                refresh()
+            }, c.get(Calendar.YEAR), c.get(Calendar.MONTH), c.get(Calendar.DAY_OF_MONTH)).apply {
+                datePicker.minDate = System.currentTimeMillis() - 1000
+            }.show()
+        }
+        box.add(timeBtn)
+
+        box.add(section("Repeat"))
+        box.add(hbox().apply {
+            listOf("Once" to 0, "Weekdays" to Schedule.WEEKDAYS, "Every day" to Schedule.EVERY_DAY).forEach { (name, mask) ->
+                add(button(name) { days = mask; refresh() }, 1f)
+            }
+        })
+        box.add(hbox().apply {
+            dayOrder.forEach { (day, letter) ->
+                val t = ToggleButton(this@ParentActivity).apply {
+                    textOn = letter; textOff = letter; this.text = letter
+                    minWidth = 0; minimumWidth = 0
+                    setPadding(0, 0, 0, 0)
+                    setOnClickListener { days = days xor (1 shl day); refresh() }
+                }
+                toggles.add(t)
+                add(t, 1f)
+            }
+        })
+        box.add(label("Tap days to choose your own, e.g. school nights. None = just once.", 12f).apply { alpha = 0.6f })
+        box.add(dateBtn)
+        box.add(summary)
+        refresh()
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Schedule message")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Schedule", null)
+            .setNegativeButton("Cancel", null)
+            .create()
+        dlg.setOnShowListener {
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val s = build(Scheduler.newId(this))
+                if (s.nextAfter(System.currentTimeMillis()) == null) {
+                    toast("That time has already passed")
+                    return@setOnClickListener
+                }
+                Scheduler.add(this, s)
+                msgInput.setText("")
+                renderSchedules()
+                toast("Scheduled – ${Scheduler.describeWhen(s.nextAfter(System.currentTimeMillis())!!)}")
+                dlg.dismiss()
+            }
+        }
+        dlg.show()
+    }
+
+    private fun renderSchedules() {
+        schedulesBox.removeAllViews()
+        val now = System.currentTimeMillis()
+        val list = Scheduler.all(this).mapNotNull { s -> s.nextAfter(now)?.let { s to it } }.sortedBy { it.second }
+        if (list.isEmpty()) {
+            schedulesBox.add(label("Nothing scheduled. Write a message above and tap Schedule…", 14f).apply { alpha = 0.6f })
+            return
+        }
+        val icon = mapOf(Buzz.GENTLE to "🔔", Buzz.LOUD to "📣", Buzz.TAKEOVER to "🚨")
+        list.forEach { (s, next) ->
+            schedulesBox.add(vbox(0).apply {
+                setPadding(0, dp(6), 0, dp(6))
+                add(label("${Scheduler.describeWhen(next)} · ${Scheduler.describeDays(s.days)}", 13f, true))
+                add(label("${icon[s.level] ?: "📣"} ${s.text}", 15f))
+                add(label("To ${s.targets.joinToString { it.name }}", 13f).apply { alpha = 0.75f })
+                isClickable = true
+                setOnClickListener {
+                    AlertDialog.Builder(this@ParentActivity)
+                        .setTitle("\"${s.text}\"")
+                        .setMessage("${Scheduler.describeDays(s.days)} · next ${Scheduler.describeWhen(next)}\nTo ${s.targets.joinToString { it.name }}")
+                        .setPositiveButton("Delete") { _, _ -> Scheduler.remove(this@ParentActivity, s.id); renderSchedules() }
+                        .setNegativeButton("Keep", null)
+                        .show()
+                }
+            })
+        }
+        schedulesBox.add(label("Tap one to delete it.", 12f).apply { alpha = 0.5f })
     }
 
     private fun scheduleAckPoll() {
@@ -269,9 +427,10 @@ class ParentActivity : Activity() {
                     n.isEmpty() -> toast("Enter a name")
                     c == null -> toast("That code doesn't look right. It starts with fam-")
                     else -> {
-                        val list = kids().filter { it.topic != c } + Kid(n, c)
+                        val list = kids().filter { it.topic != c } + Sender.Kid(n, c)
                         saveKids(list)
                         selected.add(c)
+                        Sender.saveSelected(this, selected)
                         renderKids()
                         toast("Added $n")
                     }
@@ -281,13 +440,14 @@ class ParentActivity : Activity() {
             .show()
     }
 
-    private fun removeKid(kid: Kid) {
+    private fun removeKid(kid: Sender.Kid) {
         AlertDialog.Builder(this)
             .setTitle("Remove ${kid.name}?")
             .setMessage("You can add them back later with the code from their phone.")
             .setPositiveButton("Remove") { _, _ ->
                 saveKids(kids().filter { it.topic != kid.topic })
                 selected.remove(kid.topic)
+                Sender.saveSelected(this, selected)
                 renderKids()
             }
             .setNegativeButton("Cancel", null)
@@ -315,16 +475,8 @@ class ParentActivity : Activity() {
 
     private fun myName() = store().getString("myName", "") ?: ""
 
-    private fun kids(): List<Kid> {
-        val arr = JSONArray(store().getString("kids", "[]"))
-        return (0 until arr.length()).map { arr.getJSONObject(it) }.map { Kid(it.getString("name"), it.getString("topic")) }
-    }
-
-    private fun saveKids(list: List<Kid>) {
-        val arr = JSONArray()
-        list.forEach { arr.put(JSONObject().put("name", it.name).put("topic", it.topic)) }
-        store().edit().putString("kids", arr.toString()).apply()
-    }
+    private fun kids() = Sender.kids(this)
+    private fun saveKids(list: List<Sender.Kid>) = Sender.saveKids(this, list)
 
     private fun history() = JSONArray(store().getString("history", "[]"))
     private fun saveHistory(a: JSONArray) = store().edit().putString("history", a.toString()).apply()
